@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -27,10 +27,11 @@ namespace DocExtract
     private int pageIndex;
     private bool busy;
     private static readonly string HistoryPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DocExtract", "history.jsonl");
-    private static readonly string Filter = "Documents|*.pdf;*.docx;*.txt;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|PDF|*.pdf|Word|*.docx|Images|*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|Text|*.txt";
+    private string Filter => $"{T("Documents")}|*.pdf;*.docx;*.txt;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|PDF|*.pdf|Word|*.docx|{T("Images")}|*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|{T("Text")}|*.txt";
     public MainWindow()
     {
         InitializeComponent();
+        InitializeLanguage();
         SelectFileButton.Click += SelectFile_Click;
         ExtractButton.Click += Extract_Click;
         SaveButton.Click += Save_Click;
@@ -51,15 +52,15 @@ namespace DocExtract
         SaveButton.IsEnabled = !busy && !string.IsNullOrWhiteSpace(ExtractedTextBox.Text);
         PrevButton.IsEnabled = !busy && previewPdf != null && pageIndex > 0;
         NextButton.IsEnabled = !busy && previewPdf != null && pageIndex + 1 < previewPdf.PageCount;
-        LanguageBox.IsEnabled = ForceOcr.IsEnabled = !busy;
+        UiLanguageBox.IsEnabled = LanguageBox.IsEnabled = ForceOcr.IsEnabled = !busy;
         BusyBar.IsIndeterminate = busy;
     }
     private void SetBusy(bool value) { busy = value; UpdateButtons(); }
-    private void Error(Exception ex) { StatusText.Text = "خطا: " + ex.Message; MessageBox.Show(ex.Message, "DocExtract", MessageBoxButton.OK, MessageBoxImage.Error); }
+    private void Error(Exception ex) { SetStatus("Error", ex.Message); MessageBox.Show(ex.Message, "DocExtract", MessageBoxButton.OK, MessageBoxImage.Error); }
     private static bool IsImage(string ext) => ext is ".jpg" or ".jpeg" or ".png" or ".bmp" or ".tif" or ".tiff";
     private async void SelectFile_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFileDialog { Filter = Filter, Title = "انتخاب سند" };
+        var dialog = new OpenFileDialog { Filter = Filter, Title = T("SelectFile") };
         if (dialog.ShowDialog() != true) return;
         selectedFile = dialog.FileName;
         SetBusy(true);
@@ -69,8 +70,8 @@ namespace DocExtract
             var ext = Path.GetExtension(selectedFile).ToLowerInvariant();
             if (ext == ".pdf") { previewPdf = await OpenPdf(selectedFile); await ShowPdfPage(); }
             else if (IsImage(ext)) { using var stream = File.OpenRead(selectedFile); DocumentPreview.Source = Bitmap(stream); }
-            else PageText.Text = "پیش‌نمایش تصویری برای این فرمت موجود نیست";
-            StatusText.Text = "سند انتخاب شد";
+            else PageText.SetResourceReference(System.Windows.Controls.TextBlock.TextProperty, "NoPreview");
+            SetStatus("Selected");
         } catch (Exception ex) { Error(ex); } finally { SetBusy(false); }
     }
     private static async Task<WinPdf> OpenPdf(string path) => await WinPdf.LoadFromFileAsync(await StorageFile.GetFileFromPathAsync(path));
@@ -101,14 +102,14 @@ namespace DocExtract
         int next = pageIndex + delta; if (next < 0 || next >= previewPdf.PageCount) return;
         SetBusy(true); try { pageIndex = next; await ShowPdfPage(); } catch (Exception ex) { Error(ex); } finally { SetBusy(false); }
     }
-    private static TesseractEngine Engine(string language)
+    private TesseractEngine Engine(string language)
     {
         string dir = Path.Combine(AppContext.BaseDirectory, "tessdata");
-        foreach (string lang in language.Split('+')) if (!File.Exists(Path.Combine(dir, lang + ".traineddata"))) throw new FileNotFoundException("فایل زبان OCR موجود نیست: " + lang);
+        foreach (string lang in language.Split('+')) if (!File.Exists(Path.Combine(dir, lang + ".traineddata"))) throw new FileNotFoundException(T("Missing", lang));
         return new TesseractEngine(dir, language, EngineMode.LstmOnly);
     }
     private static string Ocr(TesseractEngine engine, Pix pix) { using var page = engine.Process(pix, PageSegMode.Auto); return page.GetText(); }
-    private static string ExtractImage(string path, string lang)
+    private string ExtractImage(string path, string lang)
     {
         using var engine = Engine(lang);
         // WPF decodes all TIFF frames; PNG encoding normalizes input for Tesseract.
@@ -122,12 +123,12 @@ namespace DocExtract
         }
         return result.ToString();
     }
-    private static async Task<string> ExtractDocument(string path, string lang, bool force)
+    private async Task<string> ExtractDocument(string path, string lang, bool force)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
         if (IsImage(ext)) return await Task.Run(() => ExtractImage(path, lang));
         if (ext == ".txt") return await File.ReadAllTextAsync(path);
-        if (ext == ".docx") return await Task.Run(() => { using var doc = WordprocessingDocument.Open(path, false); return string.Join(Environment.NewLine, doc.MainDocumentPart?.Document.Body?.Descendants<Paragraph>().Select(p => p.InnerText) ?? Enumerable.Empty<string>()); });
+        if (ext == ".docx") return await Task.Run(() => { using var doc = WordprocessingDocument.Open(path, false); return string.Join(Environment.NewLine, doc.MainDocumentPart?.Document?.Body?.Descendants<Paragraph>().Select(p => p.InnerText) ?? Enumerable.Empty<string>()); });
         if (ext != ".pdf") throw new NotSupportedException(ext);
         var texts = await Task.Run(() => { using var doc = UglyToad.PdfPig.PdfDocument.Open(path); return doc.GetPages().Select(p => ContentOrderTextExtractor.GetText(p)).ToArray(); });
         WinPdf? pdf = null; var result = new StringBuilder();
@@ -138,7 +139,7 @@ namespace DocExtract
                 byte[] bytes = await Render(pdf, i, 2500);
                 text = await Task.Run(() => { using var engine = Engine(lang); using var pix = Pix.LoadFromMemory(bytes); return Ocr(engine, pix); });
             }
-            if (!string.IsNullOrWhiteSpace(text)) result.AppendLine($"--- صفحه {i+1} ---\n{text}\n");
+            if (!string.IsNullOrWhiteSpace(text)) result.AppendLine($"--- {T("Page")} {i+1} ---\n{text}\n");
         }
         return result.ToString();
     }
@@ -146,15 +147,15 @@ namespace DocExtract
     {
         if (busy || selectedFile.Length == 0) return;
         string lang = OcrLanguage; bool force = ForceOcr.IsChecked == true;
-        SetBusy(true); StatusText.Text = "در حال استخراج...";
-        try { ExtractedTextBox.Text = await ExtractDocument(selectedFile, lang, force); StatusText.Text = string.IsNullOrWhiteSpace(ExtractedTextBox.Text) ? "متنی یافت نشد" : "استخراج انجام شد"; Record(selectedFile, StatusText.Text); }
+        SetBusy(true); SetStatus("Working");
+        try { ExtractedTextBox.Text = await ExtractDocument(selectedFile, lang, force); SetStatus(string.IsNullOrWhiteSpace(ExtractedTextBox.Text) ? "Empty" : "Done"); Record(selectedFile, statusKey); }
         catch (Exception ex) { Error(ex); } finally { SetBusy(false); }
     }
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new SaveFileDialog { Filter = "Text|*.txt|Word|*.docx|Excel|*.xlsx|JSON|*.json", FileName = Path.GetFileNameWithoutExtension(selectedFile) + "_Extracted", AddExtension = true, OverwritePrompt = true };
+        var dialog = new SaveFileDialog { Title = T("Save"), Filter = $"{T("Text")}|*.txt|Word|*.docx|Excel|*.xlsx|JSON|*.json", FileName = Path.GetFileNameWithoutExtension(selectedFile) + "_Extracted", AddExtension = true, OverwritePrompt = true };
         if (dialog.ShowDialog() != true) return;
-        try { if (selectedFile.Length > 0 && string.Equals(Path.GetFullPath(dialog.FileName), Path.GetFullPath(selectedFile), StringComparison.OrdinalIgnoreCase)) throw new IOException("فایل اصلی را بازنویسی نکنید."); SaveOutput(dialog.FileName, ExtractedTextBox.Text); StatusText.Text = "خروجی ذخیره شد"; } catch (Exception ex) { Error(ex); }
+        try { if (selectedFile.Length > 0 && string.Equals(Path.GetFullPath(dialog.FileName), Path.GetFullPath(selectedFile), StringComparison.OrdinalIgnoreCase)) throw new IOException(T("Overwrite")); SaveOutput(dialog.FileName, ExtractedTextBox.Text); SetStatus("Saved"); } catch (Exception ex) { Error(ex); }
     }
     private void SaveOutput(string path, string text)
     {
@@ -162,11 +163,11 @@ namespace DocExtract
     }
     private async void Batch_Click(object sender, RoutedEventArgs e)
     {
-        var files = new OpenFileDialog { Filter = Filter, Multiselect = true }; if (files.ShowDialog() != true) return;
-        var folder = new OpenFolderDialog { Title = "پوشه خروجی TXT" }; if (folder.ShowDialog() != true) return;
+        var files = new OpenFileDialog { Title = T("Batch"), Filter = Filter, Multiselect = true }; if (files.ShowDialog() != true) return;
+        var folder = new OpenFolderDialog { Title = T("Folder") }; if (folder.ShowDialog() != true) return;
         string lang = OcrLanguage; bool force = ForceOcr.IsChecked == true; int ok = 0; var errors = new List<string>();
         SetBusy(true);
-        try { foreach (var file in files.FileNames) { StatusText.Text = $"پردازش {Path.GetFileName(file)}"; try { string text = await ExtractDocument(file,lang,force); if (string.IsNullOrWhiteSpace(text)) throw new IOException("متنی یافت نشد"); string output = Path.Combine(folder.FolderName, Path.GetFileName(file) + "_Extracted.txt"); for(int n=1; File.Exists(output);n++) output=Path.Combine(folder.FolderName,Path.GetFileName(file)+$"_Extracted_{n}.txt"); await File.WriteAllTextAsync(output,text,Encoding.UTF8); ok++; Record(file,"پردازش گروهی موفق"); } catch(Exception ex) { errors.Add(Path.GetFileName(file)+": "+ex.Message); } } StatusText.Text = $"موفق: {ok} | ناموفق: {errors.Count}"; if(errors.Count>0) MessageBox.Show(string.Join("\n",errors),"گزارش پردازش"); } finally { SetBusy(false); }
+        try { foreach (var file in files.FileNames) { SetStatus("Processing", Path.GetFileName(file)); try { string text = await ExtractDocument(file,lang,force); if (string.IsNullOrWhiteSpace(text)) throw new IOException(T("Empty")); string output = Path.Combine(folder.FolderName, Path.GetFileName(file) + "_Extracted.txt"); for(int n=1; File.Exists(output);n++) output=Path.Combine(folder.FolderName,Path.GetFileName(file)+$"_Extracted_{n}.txt"); await File.WriteAllTextAsync(output,text,Encoding.UTF8); ok++; Record(file,"BatchDone"); } catch(Exception ex) { errors.Add(Path.GetFileName(file)+": "+ex.Message); } } SetStatus("Summary", ok, errors.Count); if(errors.Count>0) MessageBox.Show(string.Join("\n",errors),T("Report")); } finally { SetBusy(false); }
     }
     private static void Record(string path,string status)
     {
@@ -175,21 +176,21 @@ namespace DocExtract
     private record HistoryEntry(DateTime Time,string File,string Status);
     private void History_Click(object sender,RoutedEventArgs e)
     {
-        try { var lines = File.Exists(HistoryPath) ? File.ReadLines(HistoryPath).Reverse().Take(500).Select(s=>JsonSerializer.Deserialize<HistoryEntry>(s)).Where(x=>x!=null).Select(x=>$"{x!.Time:g} | {x.File} | {x.Status}") : Enumerable.Empty<string>(); var box = new System.Windows.Controls.TextBox { Text=string.Join(Environment.NewLine,lines), IsReadOnly=true, TextWrapping=TextWrapping.Wrap, VerticalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto }; new Window { Owner=this, Title="سوابق محلی", Width=800,Height=500,Content=box,FlowDirection=FlowDirection.RightToLeft,WindowStartupLocation=WindowStartupLocation.CenterOwner }.ShowDialog(); } catch(Exception ex) { Error(ex); }
+        try { var lines = File.Exists(HistoryPath) ? File.ReadLines(HistoryPath).Reverse().Take(500).Select(s=>JsonSerializer.Deserialize<HistoryEntry>(s)).Where(x=>x!=null).Select(x=>$"{x!.Time:g} | {x.File} | {HistoryStatus(x.Status)}") : Enumerable.Empty<string>(); var box = new System.Windows.Controls.TextBox { Text=string.Join(Environment.NewLine,lines), IsReadOnly=true, TextWrapping=TextWrapping.Wrap, VerticalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto }; new Window { Owner=this, Title=T("LocalHistory"), Width=800,Height=500,Content=box,FlowDirection=this.FlowDirection,WindowStartupLocation=WindowStartupLocation.CenterOwner }.ShowDialog(); } catch(Exception ex) { Error(ex); }
     }
     private async void Tables_Click(object sender,RoutedEventArgs e)
     {
-        var dialog = new SaveFileDialog { Filter="Excel|*.xlsx", FileName=Path.GetFileNameWithoutExtension(selectedFile)+"_Tables", AddExtension=true }; if(dialog.ShowDialog()!=true)return;
+        var dialog = new SaveFileDialog { Title=T("Tables"), Filter="Excel|*.xlsx", FileName=Path.GetFileNameWithoutExtension(selectedFile)+"_Tables", AddExtension=true }; if(dialog.ShowDialog()!=true)return;
         SetBusy(true);
-        try { string file=selectedFile; int count=await ExportTables(file,dialog.FileName); StatusText.Text=$"تعداد شیت خروجی: {count}"; } catch(Exception ex){Error(ex);} finally{SetBusy(false);}
+        try { string file=selectedFile; int count=await ExportTables(file,dialog.FileName); SetStatus("SheetCount", count); } catch(Exception ex){Error(ex);} finally{SetBusy(false);}
     }
-    private static async Task<int> ExportTables(string file,string output)
+    private async Task<int> ExportTables(string file,string output)
     {
         using var workbook=new XLWorkbook(); int count=0;
         if(Path.GetExtension(file).Equals(".docx",StringComparison.OrdinalIgnoreCase)) {
             using var doc=WordprocessingDocument.Open(file,false);
-            foreach(var table in doc.MainDocumentPart?.Document.Body?.Descendants<Table>() ?? Enumerable.Empty<Table>()) {
-                var sheet=workbook.Worksheets.Add($"Table {++count}"); int r=1;
+            foreach(var table in doc.MainDocumentPart?.Document?.Body?.Descendants<Table>() ?? Enumerable.Empty<Table>()) {
+                var sheet=workbook.Worksheets.Add($"{T("Table")} {++count}"); int r=1;
                 foreach(var row in table.Elements<TableRow>()) { int c=1; foreach(var cell in row.Elements<TableCell>()) sheet.Cell(r,c++).Value=cell.InnerText; r++; } sheet.ColumnsUsed().AdjustToContents(1, 100);
             }
         } else {
@@ -201,7 +202,7 @@ namespace DocExtract
                 var bitmap=Bitmap(stream);
                 var words=page.GetWords().Select(w=>new TableWord(w.Text,w.BoundingBox.Left,(double)page.Height-w.BoundingBox.Top,w.BoundingBox.Right,(double)page.Height-w.BoundingBox.Bottom)).ToList();
                 foreach(var table in FindTables(words,bitmap,(double)page.Width,(double)page.Height)) {
-                    var sheet=workbook.Worksheets.Add($"Table {++count} - P{page.Number}");
+                    var sheet=workbook.Worksheets.Add($"{T("Table")} {++count} - {T("Page")} {page.Number}");
                     for(int r=0;r<table.Count;r++) for(int c=0;c<table[r].Length;c++) {
                         string value=table[r][c];
                         if(r>0 && System.Text.RegularExpressions.Regex.IsMatch(value,@"^-?(0|[1-9][0-9]*)(\.[0-9]+)?$") && value.Length<=15 && double.TryParse(value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out double n)) sheet.Cell(r+1,c+1).Value=n;
@@ -213,7 +214,7 @@ namespace DocExtract
                 }
             }
         }
-        if(count==0)throw new InvalidOperationException("جدول قابل تشخیص یافت نشد. این نسخه برای جدول PDF متنی با خطوط افقی و عنوان Table طراحی شده است."); workbook.SaveAs(output);return count;
+        if(count==0)throw new InvalidOperationException(T("NoTables")); workbook.SaveAs(output);return count;
     }
     private record TableWord(string Text,double X,double Y,double Right,double Bottom) { public double Mid => (Y+Bottom)/2; }
     private record Rule(double X,double Right,double Y);
@@ -310,10 +311,10 @@ namespace DocExtract
             using var workbook = new XLWorkbook();
 
             var sheet =
-                workbook.Worksheets.Add("Extracted Text");
+                workbook.Worksheets.Add(T("TextHeader"));
 
-            sheet.Cell(1, 1).Value = "ردیف";
-            sheet.Cell(1, 2).Value = "متن استخراج شده";
+            sheet.Cell(1, 1).Value = T("Row");
+            sheet.Cell(1, 2).Value = T("TextHeader");
 
             sheet.Range("A1:B1").Style.Font.Bold = true;
 
